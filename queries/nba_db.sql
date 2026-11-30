@@ -42,7 +42,7 @@ WHERE created_at >= now() - make_interval(days => $1);
 WITH inserted AS (
     INSERT INTO public.v2_nba_daily_bets (analysis, price, game_time, game_tag)
     SELECT sqlc.arg(analysis_json), sqlc.arg(price), sqlc.arg(game_time), sqlc.arg(game_tag)
-    WHERE NOT EXISTS (
+    WHERE sqlc.arg(game_time) > clock_timestamp() AND NOT EXISTS (
         SELECT 1
         FROM public.v2_nba_daily_bets
         WHERE

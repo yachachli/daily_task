@@ -8,7 +8,8 @@ from dateutil.parser import parse as parse_datetime
 from msgspec import DecodeError
 from neverraise import Err, ErrAsync, Ok, ResultAsync
 
-from daily_bets.publication_receipt import attach_receipt, record_publication, freeze_quote, QuoteBatch, record_quotes, recover_publications
+from daily_bets.publication_receipt import attach_receipt, freeze_quote, QuoteBatch, record_quotes, recover_publications
+from daily_bets.nba_publication import NbaPublication, PregameDeadlinePassed, pregame
 from daily_bets.analysis.existing_bets import make_existing_bet_key
 from daily_bets.db import nba_alt_db as db
 from daily_bets.db_pool import DBPool
@@ -150,6 +151,9 @@ def do_analysis(
     db.NbaAltCopyAnalysisParams,
     NoTeamFoundError | NoPlayerFoundError | HttpError | DecodeError,
 ]:
+    if not pregame(event.commence_time):
+        return ErrAsync(PregameDeadlinePassed())
+
     team_abv_player: str | None
     team_abv_opponent: str | None
 
@@ -239,6 +243,7 @@ async def filter_existing_analysis_params(
     params: list[tuple[SportEvent, Outcome, str]],
 ) -> list[tuple[SportEvent, Outcome, str]]:
     filtered: list[tuple[SportEvent, Outcome, str]] = []
+    params = [param for param in params if pregame(param[0].commence_time)]
     skipped_count = 0
     unresolved_count = 0
     async with pool.acquire() as conn:
@@ -301,6 +306,8 @@ async def get_analysis_params(
             return []
 
     for event in events:
+        if not pregame(event.commence_time):
+            continue
         logger.info(f"Processing event: {event.home_team} vs {event.away_team}")
         game_dt = datetime.fromisoformat(
             event.commence_time.replace("Z", "+00:00")
@@ -348,7 +355,6 @@ async def get_analysis_params(
 
 async def run(pool: DBPool):
     end_date = (datetime.now(timezone.utc) + timedelta(days=3)).date()
-    copy_params: list[db.NbaAltCopyAnalysisParams] = []
     logger.info(f"Fetching tomorrow's NBA events: {end_date}")
 
     logger.info("Fetching NBA map from db")
@@ -361,7 +367,13 @@ async def run(pool: DBPool):
             pool, nba_map, analysis_params
         )
         logger.info(f"Processing {len(analysis_params)} analysis params")
-        analysis_jsons = await batch_calls_result_async(
+        async with pool.acquire() as conn:
+            dedupe_count = await db.nba_alt_dedupe_recent_analysis(conn, days=1)
+            if dedupe_count:
+                logger.info("Deleted %s recent duplicate NBA bets", dedupe_count)
+            await recover_publications(conn, "public.v2_nba_alt_daily_bets")
+        publication = NbaPublication(pool, "public.v2_nba_alt_daily_bets", db.nba_alt_upsert_analysis)
+        await batch_calls_result_async(
             [
                 (
                     nba_map,
@@ -375,38 +387,19 @@ async def run(pool: DBPool):
             ],
             do_analysis,
             batch_size=5,
+            on_batch=publication.publish,
             delay_between_batches=0.5,
         )
-        for res in analysis_jsons:
-            # fmt: off
-            match res:
-                case Ok(analysis_params): copy_params.append(analysis_params)  # noqa: E701
-                case Err(e): logger.error(f"Error handling outcome: {e!r}")  # noqa: E701
-            # fmt: on
-
     async with pool.acquire() as conn:
-        dedupe_count = await db.nba_alt_dedupe_recent_analysis(conn, days=1)
-        if dedupe_count:
-            logger.info(f"Deleted {dedupe_count} recent duplicate NBA alt bets")
-        await recover_publications(conn, "public.v2_nba_alt_daily_bets")
-        upsert_count = 0
-        for param in copy_params:
-            inserted = (
-                await db.nba_alt_upsert_analysis(
-                    conn,
-                    analysis_json=param.analysis,
-                    price=param.price,
-                    game_time=param.game_time,
-                    game_tag=param.game_tag,
-                )
-                or 0
-            )
-            upsert_count += inserted
-            if inserted:
-                await record_publication(conn, analysis_text=param.analysis, source_table="public.v2_nba_alt_daily_bets", event_start=param.game_time)
         try:
             backup_inserted = await nba_alt_backup.run_backup_maintenance(conn, days=14)
-        except Exception as e:
-            logger.error(f"Backup maintenance failed: {e!r}")
+        except Exception as error:
+            logger.error("Backup maintenance failed (%s)", type(error).__name__)
             backup_inserted = 0
-    print(f"Inserted {upsert_count} records; backup sync inserted {backup_inserted}")
+    await publication.translate()
+    print(f"Inserted {publication.inserted} records; backup sync inserted {backup_inserted}", flush=True)
+    if publication.failed:
+        raise RuntimeError(f"NBA scoring incomplete: {publication.failed}/{len(analysis_params)} requests failed; successful rows retained for retry")
+    return {"analyzed":len(analysis_params), "inserted":publication.inserted,
+            "deadline_skipped":publication.deadline_skipped,"source_table":publication.source_table,
+            "status":"published" if publication.inserted else "no_new_resolvable_markets"}

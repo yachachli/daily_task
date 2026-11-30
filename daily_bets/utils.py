@@ -10,11 +10,15 @@ async def batch_calls_result_async[T, E](
     func: t.Callable[..., ResultAsync[T, E]],
     batch_size: int,
     delay_between_batches: float = 0.0,
+    on_batch: t.Callable[[list[Result[T, E]]], t.Awaitable[None]] | None = None,
 ) -> list[Result[T, E]]:
     results: list[Result[T, E]] = []
     chunks = list(batched(datas, batch_size))
     for i, chunk in enumerate(chunks):
-        results.extend(await asyncio.gather(*(func(*params) for params in chunk)))
+        completed = await asyncio.gather(*(func(*params) for params in chunk))
+        if on_batch is not None:
+            await on_batch(completed)
+        results.extend(completed)
         # Add delay between batches (but not after the last batch)
         if delay_between_batches > 0 and i < len(chunks) - 1:
             await asyncio.sleep(delay_between_batches)
