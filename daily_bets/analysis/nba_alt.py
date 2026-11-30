@@ -1,5 +1,4 @@
 import asyncio
-import json
 import typing as t
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -10,7 +9,8 @@ from dateutil.parser import parse as parse_datetime
 from msgspec import DecodeError
 from neverraise import Err, ErrAsync, Ok, ResultAsync
 
-from daily_bets.publication_receipt import attach_receipt, record_publication, freeze_quote, QuoteBatch, record_quotes, recover_publications
+from daily_bets.publication_receipt import attach_receipt, freeze_quote, QuoteBatch, record_quotes, recover_publications
+from daily_bets.nba_publication import NbaPublication, PregameDeadlinePassed, pregame
 from daily_bets.analysis.existing_bets import make_existing_bet_key
 from daily_bets.db import nba_db as db
 from daily_bets.db_pool import DBPool
@@ -153,6 +153,9 @@ def do_analysis(
     db.NbaCopyAnalysisParams,
     NoTeamFoundError | NoPlayerFoundError | HttpError | DecodeError,
 ]:
+    if not pregame(event.commence_time):
+        return ErrAsync(PregameDeadlinePassed())
+
     team_abv_player: str | None
     team_abv_opponent: str | None
 
@@ -242,6 +245,7 @@ async def filter_existing_analysis_params(
     params: list[tuple[SportEvent, Outcome, str]],
 ) -> list[tuple[SportEvent, Outcome, str]]:
     filtered: list[tuple[SportEvent, Outcome, str]] = []
+    params = [param for param in params if pregame(param[0].commence_time)]
     skipped_count = 0
     unresolved_count = 0
     async with pool.acquire() as conn:
@@ -302,6 +306,8 @@ async def get_analysis_params(
             raise RuntimeError("NBA event fetch failed")
 
     for event in events:
+        if not pregame(event.commence_time):
+            continue
         logger.info(f"Processing event: {event.home_team} vs {event.away_team}")
         game_dt = datetime.fromisoformat(
             event.commence_time.replace("Z", "+00:00")
@@ -349,7 +355,6 @@ async def get_analysis_params(
 
 async def run(pool: DBPool):
     end_date = (datetime.now(timezone.utc) + timedelta(days=3)).date()
-    copy_params: list[db.NbaCopyAnalysisParams] = []
     logger.info(f"Fetching tomorrow's NBA events: {end_date}")
 
     logger.info("Fetching NBA alt map from db")
@@ -371,7 +376,13 @@ async def run(pool: DBPool):
             pool, nba_alt_map, analysis_params
         )
         logger.info(f"Processing {len(analysis_params)} analysis params")
-        analysis_jsons = await batch_calls_result_async(
+        async with pool.acquire() as conn:
+            dedupe_count = await db.nba_dedupe_recent_analysis(conn, days=1)
+            if dedupe_count:
+                logger.info("Deleted %s recent duplicate NBA bets", dedupe_count)
+            await recover_publications(conn, "public.v2_nba_daily_bets")
+        publication = NbaPublication(pool, "public.v2_nba_daily_bets", db.nba_upsert_analysis, getattr(Env, "TRANSLATE_ES_URL", "") or "")
+        await batch_calls_result_async(
             [
                 (
                     nba_alt_map,
@@ -385,78 +396,26 @@ async def run(pool: DBPool):
             ],
             do_analysis,
             batch_size=10,
+            on_batch=publication.publish,
         )
-        for res in analysis_jsons:
-            # fmt: off
-            match res:
-                case Ok(analysis_row): copy_params.append(analysis_row)  # noqa: E701
-                case Err(e): logger.error(f"Error handling outcome: {e!r}")  # noqa: E701
-            # fmt: on
-
     async with pool.acquire() as conn:
-        dedupe_count = await db.nba_dedupe_recent_analysis(conn, days=1)
-        if dedupe_count:
-            logger.info(f"Deleted {dedupe_count} recent duplicate NBA bets")
-        await recover_publications(conn, "public.v2_nba_daily_bets")
-        upsert_count = 0
-        translate_url = getattr(Env, "TRANSLATE_ES_URL", "") or ""
-        if not translate_url:
-            logger.warning(
-                "TRANSLATE_ES_URL is not set — new bets will NOT get Spanish translations"
-            )
-        async with httpx.AsyncClient() as translate_client:
-            for param in copy_params:
-                inserted = (
-                    await db.nba_upsert_analysis(
-                        conn,
-                        analysis_json=param.analysis,
-                        price=param.price,
-                        game_time=param.game_time,
-                        game_tag=param.game_tag,
-                    )
-                    or 0
-                )
-                upsert_count += inserted
-                if inserted:
-                    await record_publication(conn, analysis_text=param.analysis, source_table="public.v2_nba_daily_bets", event_start=param.game_time)
-                if inserted and translate_url:
-                    try:
-                        res = await translate_client.post(
-                            translate_url,
-                            json={"analysis": param.analysis},
-                            timeout=30,
-                        )
-                        if res.is_success:
-                            analysis_es = res.json()["analysis_es"]
-                            await conn.execute(
-                                "UPDATE v2_nba_daily_bets SET analysis_es = $1 "
-                                "WHERE game_time = $2 AND game_tag = $3 "
-                                "AND analysis->>'short_answer' = $4",
-                                analysis_es,
-                                param.game_time,
-                                param.game_tag,
-                                json.loads(param.analysis)["short_answer"],
-                            )
-                        else:
-                            logger.warning(
-                                f"ES translation HTTP {res.status_code} for {param.game_tag}"
-                            )
-                    except Exception as e:
-                        logger.warning(f"ES translation failed for {param.game_tag}: {e!r}")
         try:
             backup_inserted = await nba_backup.run_backup_maintenance(conn, days=14)
-        except Exception as e:
-            logger.error(f"Backup maintenance failed: {e!r}")
+        except Exception as error:
+            logger.error("Backup maintenance failed (%s)", type(error).__name__)
             backup_inserted = 0
-    print(f"Inserted {upsert_count} records; backup sync inserted {backup_inserted}", flush=True)
-    failures = len(analysis_params) - len(copy_params)
+    await publication.translate()
+    print(f"Inserted {publication.inserted} records; backup sync inserted {backup_inserted}", flush=True)
+    failures = publication.failed
     if failures:
         raise RuntimeError(f"NBA scoring incomplete: {failures}/{len(analysis_params)} requests failed; successful rows retained for retry")
     # Prove successful analyses reached the app-facing table. A retry must not
     # report success merely because the request loop completed.
-    if copy_params:
+    if publication.scored:
         remaining = await filter_existing_analysis_params(pool, nba_alt_map, analysis_params)
         if remaining:
             raise RuntimeError(f"NBA publication incomplete: {len(remaining)} analyzed props missing from storage")
     return {"market_outcomes": market_count, "analyzed": len(analysis_params),
-            "inserted": upsert_count, "status": "published" if copy_params else "no_new_resolvable_markets"}
+            "inserted": publication.inserted, "deadline_skipped": publication.deadline_skipped,
+            "source_table": publication.source_table,
+            "status": "published" if publication.inserted else "no_new_resolvable_markets"}

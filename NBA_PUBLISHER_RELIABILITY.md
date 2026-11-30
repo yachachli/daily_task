@@ -24,9 +24,9 @@ empty feed during the first few minutes was not evidence of a hung job.
 
 ## Active safeguards
 
-- Primary remains 08:15 UTC. Four backup triggers: 11:37, 14:37, 17:37,
-  and 20:37 UTC daily. In Pacific standard time these are 00:15, 03:37,
-  06:37, 09:37, and 12:37. UTC schedules shift an hour locally during DST.
+- Current primary is 01:45 America/Los_Angeles. Four backup triggers: 11:37,
+  14:37, 17:37, and 20:37 UTC daily. Those backups are 03:37, 06:37, 09:37,
+  and 12:37 Pacific standard time and shift an hour locally during DST.
 - Each backup reads current provider markets and skips already stored
   player/game/stat/line keys; new markets can still be published.
 - Shared GitHub concurrency group with cancel-in-progress disabled.
@@ -60,3 +60,9 @@ rendering is separate from verifying that analyzed rows reached the DB.
 Tests: `uv run python -m unittest discover -s tests -v`.
 Manual recovery: dispatch `daily_nba_alt_bets.yml` on main; do not run `nba`
 expecting it to fill the app-facing table.
+
+The deadline repair in `PUBLICATION_TIMING.md` publishes completed batches,
+defers translation until scoring/publication finishes, and counts opportunities
+that expire without inserting them. Its source and database checks use recorded
+provider starts; authoritative kickoff disagreement still requires investigation.
+Publishing is not proof of a user's app impression or of profitable selections.

@@ -1,6 +1,6 @@
 import os
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 for key in ('DB_NAME','DB_USER','DB_PASS','DB_HOST','API_KEY','NBA_ANALYSIS_API_URL','NBA_ALT_ANALYSIS_API_URL','NFL_ANALYSIS_API_URL','MLB_ANALYSIS_API_URL','WNBA_ANALYSIS_API_URL'):
@@ -45,6 +45,9 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
         event = SportEvent('one','basketball_nba','NBA','2030-01-01T20:00:00Z','Boston Celtics','Dallas Mavericks')
         outcome = SimpleNamespace(description='Player')
         params = [(event, outcome, 'points')]
+        async def batches(*args, on_batch, **kwargs):
+            await on_batch(responses)
+            return responses
         with ExitStack() as stack:
             for target, value in [
                 ('NbaAltMap.from_db', AsyncMock(return_value=object())),
@@ -52,15 +55,15 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
                 ('require_verified_stats', AsyncMock(side_effect=readiness_error)),
                 ('resolve_player_context', lambda *args: (1,'BOS','DAL','DAL@BOS')),
                 ('filter_existing_analysis_params', AsyncMock(side_effect=[params, remaining])),
-                ('batch_calls_result_async', AsyncMock(return_value=responses)),
+                ('batch_calls_result_async', AsyncMock(side_effect=batches)),
                 ('db.nba_dedupe_recent_analysis', AsyncMock(return_value=0)),
                 ('db.nba_upsert_analysis', AsyncMock(return_value=1)),
-                ('record_publication', AsyncMock()),
                 ('recover_publications', AsyncMock(return_value=0)),
                 ('nba_backup.run_backup_maintenance', AsyncMock(return_value=0)),
                 ('Env.TRANSLATE_ES_URL', ''),
             ]:
                 stack.enter_context(patch('daily_bets.analysis.nba_alt.'+target, value))
+            stack.enter_context(patch('daily_bets.nba_publication.record_publication', AsyncMock()))
             try:
                 return await nba_alt.run(pool)
             finally:
@@ -79,13 +82,13 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_insert_fails_verification(self):
         from types import SimpleNamespace
-        row = SimpleNamespace(analysis='{}',price=1.9,game_time=None,game_tag='DAL@BOS')
+        row = SimpleNamespace(analysis='{}',price=1.9,game_time=datetime(2030,1,1,20,tzinfo=timezone.utc),game_tag='DAL@BOS')
         with self.assertRaisesRegex(RuntimeError, 'publication incomplete'):
             await self.run_case([Ok(row)], [object()])
 
     async def test_persisted_results_report_success(self):
         from types import SimpleNamespace
-        row = SimpleNamespace(analysis='{}',price=1.9,game_time=None,game_tag='DAL@BOS')
+        row = SimpleNamespace(analysis='{}',price=1.9,game_time=datetime(2030,1,1,20,tzinfo=timezone.utc),game_tag='DAL@BOS')
         result = await self.run_case([Ok(row)], [])
         self.assertEqual(result['status'], 'published')
         self.assertEqual(result['inserted'], 1)

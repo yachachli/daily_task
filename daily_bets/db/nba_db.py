@@ -111,7 +111,7 @@ NBA_UPSERT_ANALYSIS: typing.Final[str] = """-- name: NbaUpsertAnalysis :one
 WITH inserted AS (
     INSERT INTO public.v2_nba_daily_bets (analysis, price, game_time, game_tag)
     SELECT $1, $2, $3, $4
-    WHERE NOT EXISTS (
+    WHERE $3 > clock_timestamp() AND NOT EXISTS (
         SELECT 1
         FROM public.v2_nba_daily_bets
         WHERE
