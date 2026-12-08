@@ -1,5 +1,6 @@
 """Publish completed NBA batches before starting more scoring work."""
 from datetime import datetime, timezone
+from collections import Counter
 import json
 
 import httpx
@@ -8,6 +9,7 @@ from neverraise import Err, Ok
 from daily_bets.logger import logger
 from daily_bets.publication_contract import utc
 from daily_bets.publication_receipt import record_publication
+from daily_bets.nba_quotes import SelectedSideQuoteUnavailable
 
 
 class PregameDeadlinePassed(Exception):
@@ -26,7 +28,16 @@ class NbaPublication:
         self.pool, self.source_table, self.upsert = pool, source_table, upsert
         self.translate_url = translate_url
         self.inserted = self.failed = self.deadline_skipped = self.scored = 0
+        self.quote_skipped = 0
+        self.quote_skip_reasons = Counter()
+        self.quote_skipped_keys = set()
         self.translation_rows = []
+
+    @property
+    def status(self):
+        if self.quote_skipped:
+            return 'published_with_quote_gaps' if self.inserted else 'no_selected_side_quotes'
+        return 'published' if self.inserted else 'no_new_resolvable_markets'
 
     async def publish(self, results):
         # The upsert includes a second deadline predicate evaluated by PostgreSQL.
@@ -36,6 +47,11 @@ class NbaPublication:
                 match result:
                     case Err(PregameDeadlinePassed()):
                         self.deadline_skipped += 1
+                    case Err(SelectedSideQuoteUnavailable() as error) if error.opportunity_key is not None:
+                        self.quote_skipped += 1
+                        self.quote_skip_reasons[error.reason] += 1
+                        self.quote_skipped_keys.add(error.opportunity_key)
+                        logger.warning('NBA quote coverage gap (%s)', error.reason)
                     case Err(error):
                         self.failed += 1
                         logger.error('NBA scoring failed (%s)', type(error).__name__)

@@ -99,3 +99,49 @@ class PostgreSQLDeadlineTests(unittest.IsolatedAsyncioTestCase):
             args=dict(analysis_json=analysis,price=1.9,game_time=future,game_tag='DAL@BOS')
             self.assertEqual(await upsert(self.conn,**args),1)
             self.assertEqual(await upsert(self.conn,**args),0)
+
+    async def test_selected_side_price_and_ack_commit_once_without_retry_repricing(self):
+        import json
+        from contextlib import asynccontextmanager
+        from daily_bets.db import nba_db, nba_alt_db
+        from daily_bets.nba_quotes import QuoteIndex, attach_selected_receipt
+        from daily_bets.publication_contract import quote_snapshot
+        await self.conn.execute('CREATE SCHEMA IF NOT EXISTS propgpt_evidence')
+        await self.conn.execute('''CREATE TABLE IF NOT EXISTS propgpt_evidence.publication_receipts
+            (source_table text, source_row text, receipt_id text, acknowledged_at timestamptz,
+             payload jsonb, UNIQUE(source_table,source_row,receipt_id))''')
+        await self.conn.execute('TRUNCATE propgpt_evidence.publication_receipts')
+        now = datetime.now(timezone.utc)
+        future = now + timedelta(hours=1)
+        request = dict(player_id=7, team_code='BOS', opponent_abv='DAL', stat='points', line=20.5)
+        raw = json.dumps(dict(input=request, over_under='under', grade=90,
+            forecast_generated_at=now.isoformat(), model_version='test-only'))
+        quotes = [quote_snapshot(provider='the-odds-api', event_id='test-only',
+            bookmaker='test-only', subject_name='Player', market='player_points',
+            line=20.5, side=side, price=price, provider_updated_at=now, observed_at=now)
+            for side, price in [('over',1.8),('under',2.1)]]
+
+        @asynccontextmanager
+        async def acquire():
+            yield self.conn
+
+        for table, upsert in [('public.v2_nba_daily_bets', nba_db.nba_upsert_analysis),
+                              ('public.v2_nba_alt_daily_bets', nba_alt_db.nba_alt_upsert_analysis)]:
+            analysis, price = attach_selected_receipt(raw, request_json=json.dumps(request),
+                quote_index=QuoteIndex(quotes, {'player_points':'points'}), quote_evidence=quotes[0],
+                event_id='test-only', event_start=future, game_tag='DAL@BOS', subject_name='Player',
+                trigger_side='Over', trigger_price=1.8, endpoint_alias='test-only', publisher_job='nba')
+            publication = NbaPublication(SimpleNamespace(acquire=acquire), table, upsert)
+            row = SimpleNamespace(analysis=analysis, price=price, game_time=future, game_tag='DAL@BOS')
+            await publication.publish([Ok(row)])
+            row.price = 99
+            await publication.publish([Ok(row)])
+            saved = await self.conn.fetchrow(f'''SELECT price,
+                analysis#>>'{{_publication_receipt,quote_evidence,side}}' AS side,
+                analysis#>>'{{_publication_receipt,response_text}}' AS response FROM {table}''')
+            self.assertEqual(saved['price'], 2.1)
+            self.assertEqual(saved['side'], 'under')
+            self.assertEqual(saved['response'], raw)
+            self.assertEqual(publication.inserted, 1)
+            self.assertEqual(await self.conn.fetchval('''SELECT count(*) FROM
+                propgpt_evidence.publication_receipts WHERE source_table=$1''', table), 1)
