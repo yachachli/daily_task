@@ -9,8 +9,12 @@ from dateutil.parser import parse as parse_datetime
 from msgspec import DecodeError
 from neverraise import Err, ErrAsync, Ok, ResultAsync
 
-from daily_bets.publication_receipt import attach_receipt, freeze_quote, QuoteBatch, record_quotes, recover_publications
+from daily_bets.publication_receipt import freeze_quote, QuoteBatch, record_quotes, recover_publications
 from daily_bets.nba_publication import NbaPublication, PregameDeadlinePassed, pregame
+from daily_bets.nba_quotes import (
+    PRICE_POLICY, QuoteIndex, SelectedSideQuoteUnavailable,
+    attach_selected_receipt, exclude_quote_gaps,
+)
 from daily_bets.analysis.existing_bets import make_existing_bet_key
 from daily_bets.db import nba_db as db
 from daily_bets.db_pool import DBPool
@@ -149,9 +153,10 @@ def do_analysis(
     outcome: Outcome,
     stat: str,
     quote_evidence=None,
+    quote_index=None,
 ) -> ResultAsync[
     db.NbaCopyAnalysisParams,
-    NoTeamFoundError | NoPlayerFoundError | HttpError | DecodeError,
+    NoTeamFoundError | NoPlayerFoundError | HttpError | DecodeError | PregameDeadlinePassed | SelectedSideQuoteUnavailable,
 ]:
     if not pregame(event.commence_time):
         return ErrAsync(PregameDeadlinePassed())
@@ -205,6 +210,8 @@ def do_analysis(
         stat=stat,
         line=outcome.point,
     )
+    if quote_index is None:
+        quote_index = QuoteIndex([quote_evidence] if quote_evidence else [], MARKET_TO_STAT)
 
     return (
         ResultAsync.from_coro(
@@ -220,18 +227,20 @@ def do_analysis(
             lambda e: HttpError(e),
         )
         .try_catch(
-            lambda res: attach_receipt(
+            lambda res: attach_selected_receipt(
                 res.text, request_json=msgspec.json.encode(payload),
                 endpoint_alias="NBA_ALT_ANALYSIS_API_URL",
                 event_id=event.id, event_start=event.commence_time,
                 publisher_job="nba_alt", quote_evidence=quote_evidence, game_tag=game_tag,
+                quote_index=quote_index, subject_name=outcome.description,
+                trigger_side=outcome.name, trigger_price=outcome.price,
             ),
-            lambda e: DecodeError(e),
+            lambda e: e if isinstance(e, SelectedSideQuoteUnavailable) else DecodeError(e),
         )
         .map(
-            lambda analysis: db.NbaCopyAnalysisParams(
-                analysis=analysis,
-                price=outcome.price,
+            lambda priced: db.NbaCopyAnalysisParams(
+                analysis=priced[0],
+                price=priced[1],
                 game_time=parse_datetime(event.commence_time),
                 game_tag=game_tag,
             )
@@ -362,6 +371,7 @@ async def run(pool: DBPool):
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         analysis_params = await get_analysis_params(client, end_date)
+        quote_index = QuoteIndex(getattr(analysis_params, 'quote_observations', []), MARKET_TO_STAT)
         await record_quotes(pool, analysis_params)
         market_count = len(analysis_params)
         if analysis_params:
@@ -391,6 +401,7 @@ async def run(pool: DBPool):
                     outcome,
                     stat,
                     _quote[0] if _quote else None,
+                    quote_index,
                 )
                 for event, outcome, stat, *_quote in analysis_params
             ],
@@ -406,16 +417,21 @@ async def run(pool: DBPool):
             backup_inserted = 0
     await publication.translate()
     print(f"Inserted {publication.inserted} records; backup sync inserted {backup_inserted}", flush=True)
+    print(f"NBA price policy {PRICE_POLICY}; quote gaps {publication.quote_skipped}: {dict(publication.quote_skip_reasons)}", flush=True)
     failures = publication.failed
     if failures:
         raise RuntimeError(f"NBA scoring incomplete: {failures}/{len(analysis_params)} requests failed; successful rows retained for retry")
     # Prove successful analyses reached the app-facing table. A retry must not
     # report success merely because the request loop completed.
     if publication.scored:
-        remaining = await filter_existing_analysis_params(pool, nba_alt_map, analysis_params)
+        accepted_params = exclude_quote_gaps(analysis_params, publication.quote_skipped_keys,
+            lambda event, name: resolve_player_context(nba_alt_map, event, name))
+        remaining = await filter_existing_analysis_params(pool, nba_alt_map, accepted_params)
         if remaining:
             raise RuntimeError(f"NBA publication incomplete: {len(remaining)} analyzed props missing from storage")
     return {"market_outcomes": market_count, "analyzed": len(analysis_params),
             "inserted": publication.inserted, "deadline_skipped": publication.deadline_skipped,
+            "quote_skipped": publication.quote_skipped,
+            "quote_skip_reasons": dict(publication.quote_skip_reasons), "price_policy": PRICE_POLICY,
             "source_table": publication.source_table,
-            "status": "published" if publication.inserted else "no_new_resolvable_markets"}
+            "status": publication.status}
